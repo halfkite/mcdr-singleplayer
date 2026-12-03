@@ -150,6 +150,30 @@ def test_install_verified_upstream_and_bind_current_world(welcome, tmp_path, mon
         assert read_json(profile / 'config/prime_backup/config.json')['backup']['targets'] == ['test-world']
 
 
+@pytest.mark.parametrize('config,mirrors', [
+    (None, ['https://gh-proxy.com/', 'https://ghfast.top/']),
+    ({}, ['https://gh-proxy.com/', 'https://ghfast.top/']),
+    ({'github_mirrors': ['https://mirror-b.example/', 'https://mirror-a.example/']},
+     ['https://mirror-b.example/', 'https://mirror-a.example/']),
+    ({'github_mirrors': []}, []),
+])
+def test_install_keeps_official_first_and_honors_mirror_override(tmp_path, monkeypatch, config, mirrors):
+    from singleplayer_bridge import bootstrap
+    common = tmp_path / 'common'
+    (common / 'plugins').mkdir(parents=True)
+    if config is not None:
+        write_json(common / 'download-sources.json', config)
+
+    def fetch(urls, target, digest):
+        assert urls == [bootstrap.PRIME_URL, *(mirror + bootstrap.PRIME_URL for mirror in mirrors)]
+        assert digest == bootstrap.PRIME_HASH
+        raise RuntimeError('stop after recording the download')
+
+    monkeypatch.setattr(bootstrap, 'download_checked', fetch)
+    with pytest.raises(RuntimeError, match='stop after recording'):
+        onboarding.prepare_install(common, tmp_path, 'prime_backup')
+
+
 def test_incompatible_installed_version_preserved(welcome, tmp_path):
     common, _, _ = welcome
     path = common / 'plugins/custom-pb.mcdr'

@@ -12,11 +12,16 @@ import net.minecraft.client.gui.components.AbstractWidget;
  * on close. It prepares the shared runtime, so it must not talk about connecting a save.
  */
 public final class McdrSetupGameTest implements FabricClientGameTest {
-    private record Behaviour(McdrSetupScreen.View view, AtomicInteger installs, AtomicInteger dismissals)
-            implements McdrSetupScreen.Behaviour {
+    private record Behaviour(McdrSetupScreen.View view, AtomicInteger installs, AtomicInteger dismissals,
+                             AtomicInteger exports) implements McdrSetupScreen.Behaviour {
         @Override public void install() { installs.incrementAndGet(); }
-
+        @Override public void openPython() { }
         @Override public void dismiss() { dismissals.incrementAndGet(); }
+
+        @Override public void exportError(java.util.function.Consumer<java.nio.file.Path> finished) {
+            exports.incrementAndGet();
+            finished.accept(java.nio.file.Path.of("Downloads/mcdr-error-test.txt"));
+        }
     }
 
     @Override public void runTest(ClientGameTestContext context) {
@@ -26,10 +31,9 @@ public final class McdrSetupGameTest implements FabricClientGameTest {
         context.runOnClient(client -> client.options.pauseOnLostFocus = false);
         var installs = new AtomicInteger();
         var dismissals = new AtomicInteger();
+        var exports = new AtomicInteger();
         var current = new Behaviour[] {null};
         int screens = 0;
-        String download = Component.translatable("mcdr-singleplayer.setup.download").getString();
-        String connection = Component.translatable("mcdr-singleplayer.install.chat").getString().split("%")[0];
         try {
             for (String language : new String[]{"zh_cn", "zh_tw", "en_us"}) {
                 var reload = context.computeOnClient(client -> {
@@ -37,16 +41,28 @@ public final class McdrSetupGameTest implements FabricClientGameTest {
                     return client.reloadResourcePacks();
                 });
                 context.waitFor(client -> reload.isDone(), 2400);
+                String download = Component.translatable("mcdr-singleplayer.setup.download").getString();
+                String retry = Component.translatable("mcdr-singleplayer.setup.retry").getString();
+                String export = Component.translatable("mcdr-singleplayer.setup.export_error").getString();
+                String connection = Component.translatable("mcdr-singleplayer.install.chat").getString().split("%")[0];
                 for (McdrSetupScreen.View view : views()) {
-                    current[0] = new Behaviour(view, installs, dismissals);
+                    current[0] = new Behaviour(view, installs, dismissals, exports);
                     context.setScreen(() -> new McdrSetupScreen(current[0]));
                     context.waitFor(client -> !client.isPaused(), 200);
                     context.waitTicks(5);
-                    boolean actionable = view.status() == McdrSetupScreen.Status.NEEDS_INSTALL
-                            || view.status() == McdrSetupScreen.Status.FAILED;
+                    boolean failed = view.status() == McdrSetupScreen.Status.FAILED;
+                    boolean actionable = view.status() == McdrSetupScreen.Status.NEEDS_INSTALL || failed;
                     boolean offered = context.computeOnClient(client -> Screens.getWidgets(client.gui.screen()).stream()
-                            .anyMatch(widget -> widget.active && widget.getMessage().getString().equals(download)));
+                            .anyMatch(widget -> widget.visible && widget.active && widget.getMessage().getString().equals(failed ? retry : download)));
+                    boolean exportOffered = context.computeOnClient(client -> Screens.getWidgets(client.gui.screen()).stream()
+                            .anyMatch(widget -> widget.visible && widget.active && widget.getMessage().getString().equals(export)));
                     BridgeGameTest.check(offered == actionable, "Download button visibility is wrong for " + view.status());
+                    BridgeGameTest.check(exportOffered == failed, "Export button visibility is wrong for " + view.status());
+                    if (failed) {
+                        int previous = exports.get();
+                        context.clickScreenButton("mcdr-singleplayer.setup.export_error");
+                        context.waitFor(client -> exports.get() == previous + 1);
+                    }
                     // This screen prepares the shared runtime; only chat may mention a save.
                     BridgeGameTest.check(context.computeOnClient(client -> Screens.getWidgets(client.gui.screen()).stream()
                                     .noneMatch(widget -> widget.getMessage().getString().contains(connection))),
@@ -61,7 +77,7 @@ public final class McdrSetupGameTest implements FabricClientGameTest {
             BridgeGameTest.check(installs.get() == 0, "Closing the prompt started an installation");
 
             // Esc must dismiss the prompt without starting any download.
-            current[0] = new Behaviour(needsInstall("missing"), installs, dismissals);
+            current[0] = new Behaviour(needsInstall("missing"), installs, dismissals, exports);
             context.setScreen(() -> new McdrSetupScreen(current[0]));
             context.waitTicks(5);
             context.getInput().pressKey(com.mojang.blaze3d.platform.InputConstants.KEY_ESCAPE);
@@ -70,7 +86,7 @@ public final class McdrSetupGameTest implements FabricClientGameTest {
             BridgeGameTest.check(installs.get() == 0, "Esc started an installation");
 
             // The download button installs and closes the prompt it belongs to.
-            current[0] = new Behaviour(needsInstall("missing"), installs, dismissals);
+            current[0] = new Behaviour(needsInstall("missing"), installs, dismissals, exports);
             context.setScreen(() -> new McdrSetupScreen(current[0]));
             context.waitTicks(5);
             context.clickScreenButton("mcdr-singleplayer.setup.download");

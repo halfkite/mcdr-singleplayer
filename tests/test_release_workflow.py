@@ -56,6 +56,13 @@ def test_release_tag_guard(tmp_path, monkeypatch, tag, draft, allowed):
             check_release.main()
 
 
+def test_local_release_preflight_does_not_require_published_metadata():
+    version = check_release.declared_bridge_version()
+    check_release.main(['--local-tag', version])
+    with pytest.raises(SystemExit, match='Proposed tag'):
+        check_release.main(['--local-tag', '0.0.0'])
+
+
 def test_loader_versions_stay_aligned_with_the_release():
     bridge = check_release.declared_bridge_version()
     matrix = json.loads((check_release.ROOT / 'compat/versions.json').read_text(encoding='utf8'))

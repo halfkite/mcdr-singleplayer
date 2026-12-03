@@ -1,7 +1,10 @@
 package io.github.mcdrsingleplayer;
 
+import java.nio.file.Path;
+import java.util.function.Consumer;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.screens.LoadingDotsText;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
@@ -29,9 +32,18 @@ final class McdrSetupScreen extends Screen {
         default void terminate() { }
         /** Shows the running MCDR console. */
         default void openConsole() { }
+        /** 在客户端线程回调，失败时返回 null。 */
+        default void exportError(Consumer<Path> finished) { finished.accept(null); }
     }
 
     private final Behaviour behaviour;
+    private Button terminateButton;
+    private Button pythonButton;
+    private Button downloadButton;
+    private Button exportButton;
+    private boolean retryLabel;
+    private boolean exporting;
+    private Component exportResult;
 
     McdrSetupScreen(Behaviour behaviour) {
         super(Component.translatable("mcdr-singleplayer.setup.title"));
@@ -40,36 +52,67 @@ final class McdrSetupScreen extends Screen {
 
     @Override
     protected void init() {
-        // UI_POLISH_2026
-        int buttonWidth = Math.min(200, panelWidth() - 24);
-        int center = width / 2;
-        View view = behaviour.view();
-        Status status = view.status();
-        boolean stalled = view.stalledSeconds() > 0;
-        boolean needsPython = status == Status.NEEDS_PYTHON && !stalled;
-        boolean downloadable = (status == Status.NEEDS_INSTALL || status == Status.FAILED) && !stalled;
-        int primaryY = primaryY();
-
-        if (stalled) {
-            addRenderableWidget(Button.builder(Component.translatable("mcdr-singleplayer.setup.terminate"),
-                    button -> behaviour.terminate()).bounds(center - buttonWidth / 2, primaryY, buttonWidth, 20).build());
-        }
-        if (needsPython) {
-            addRenderableWidget(Button.builder(Component.translatable("mcdr-singleplayer.setup.python_download"),
-                    button -> behaviour.openPython()).bounds(center - buttonWidth / 2, primaryY, buttonWidth, 20).build());
-        }
-        if (downloadable) {
-            addRenderableWidget(Button.builder(Component.translatable("mcdr-singleplayer.setup.download"),
-                    button -> behaviour.install()).bounds(center - buttonWidth / 2, primaryY, buttonWidth, 20).build());
-        }
-
+        int buttonWidth = Math.min(260, panelWidth() - 24);
+        int left = (width - buttonWidth) / 2;
         int half = (buttonWidth - 4) / 2;
-        int left = center - buttonWidth / 2;
-        int rowY = secondaryY();
+        terminateButton = addRenderableWidget(Button.builder(Component.translatable("mcdr-singleplayer.setup.terminate"),
+                button -> behaviour.terminate()).bounds(left, primaryY(), buttonWidth, 20).build());
+        pythonButton = addRenderableWidget(Button.builder(Component.translatable("mcdr-singleplayer.setup.python_download"),
+                button -> behaviour.openPython()).bounds(left, primaryY(), buttonWidth, 20).build());
+        downloadButton = addRenderableWidget(Button.builder(Component.translatable("mcdr-singleplayer.setup.download"),
+                button -> behaviour.install()).bounds(left, primaryY(), buttonWidth, 20).build());
+        exportButton = addRenderableWidget(Button.builder(Component.translatable("mcdr-singleplayer.setup.export_error"),
+                button -> exportError()).bounds(left, primaryY(), half, 20).build());
+        exportButton.setTooltip(Tooltip.create(Component.translatable("mcdr-singleplayer.setup.export_hint")));
         addRenderableWidget(Button.builder(Component.translatable("mcdr-singleplayer.console.button"),
-                button -> behaviour.openConsole()).bounds(left, rowY, half, 20).build());
+                button -> behaviour.openConsole()).bounds(left, secondaryY(), half, 20).build());
         addRenderableWidget(Button.builder(Component.translatable("mcdr-singleplayer.setup.close"),
-                button -> onClose()).bounds(left + half + 4, rowY, half, 20).build());
+                button -> onClose()).bounds(left + half + 4, secondaryY(), half, 20).build());
+        retryLabel = false;
+        updateButtons(behaviour.view());
+    }
+
+    @Override public void tick() {
+        updateButtons(behaviour.view());
+    }
+
+    private void updateButtons(View view) {
+        boolean stalled = view.stalledSeconds() > 0;
+        boolean failed = view.status() == Status.FAILED;
+        show(terminateButton, stalled && !failed);
+        show(pythonButton, !stalled && view.status() == Status.NEEDS_PYTHON);
+        show(downloadButton, failed || !stalled && view.status() == Status.NEEDS_INSTALL);
+        if (retryLabel != failed) {
+            retryLabel = failed;
+            int buttonWidth = Math.min(260, panelWidth() - 24);
+            int left = (width - buttonWidth) / 2;
+            int half = (buttonWidth - 4) / 2;
+            downloadButton.setWidth(failed ? half : buttonWidth);
+            downloadButton.setX(failed ? left + half + 4 : left);
+            downloadButton.setMessage(Component.translatable(failed
+                    ? "mcdr-singleplayer.setup.retry" : "mcdr-singleplayer.setup.download"));
+        }
+        show(exportButton, failed);
+        exportButton.active = exportButton.visible && !exporting;
+        if (!failed) exportResult = null;
+    }
+
+    private static void show(Button button, boolean visible) {
+        button.visible = visible;
+        button.active = visible;
+    }
+
+    private void exportError() {
+        exporting = true;
+        exportResult = Component.translatable("mcdr-singleplayer.setup.exporting");
+        updateButtons(behaviour.view());
+        behaviour.exportError(path -> {
+            exporting = false;
+            exportResult = path == null ? Component.translatable("mcdr-singleplayer.setup.export_failed")
+                    : Component.translatable("mcdr-singleplayer.setup.export_saved", path.getFileName().toString());
+            exportButton.setTooltip(Tooltip.create(path == null ? exportResult : Component.literal(path.toString())));
+            updateButtons(behaviour.view());
+        });
     }
 
     // UI_POLISH_2026
@@ -99,7 +142,9 @@ final class McdrSetupScreen extends Screen {
 
         int textWidth = panelWidth - 36;
         int y = panelY + 54;
-        int contentBottom = primaryY() - 12;
+        var resultLines = view.status() == Status.FAILED && exportResult != null
+                ? font.split(exportResult, textWidth) : java.util.List.<net.minecraft.util.FormattedCharSequence>of();
+        int contentBottom = primaryY() - 12 - Math.max(0, resultLines.size() - 1) * 10;
         int statusColor = view.status() == Status.FAILED ? 0xffff7777
                 : view.status() == Status.INSTALLING ? 0xffffd866
                 : view.status() == Status.READY ? 0xffc6e3c6 : 0xffdddddd;
@@ -130,16 +175,23 @@ final class McdrSetupScreen extends Screen {
             y += 12;
         }
 
-        int hintY = Math.min(y + 6, primaryY() - 12);
-        VanillaConfluxUi.center(graphics, font,
-                Component.translatable("mcdr-singleplayer.setup.escape_hint"),
-                width / 2, hintY, 0xff888888);
+        int hintY = Math.min(y + 6, contentBottom);
+        if (!resultLines.isEmpty()) {
+            for (var line : resultLines) {
+                VanillaConfluxUi.center(graphics, font, line, width / 2, hintY, 0xffdddddd);
+                hintY += 10;
+            }
+        } else {
+            VanillaConfluxUi.center(graphics, font,
+                    Component.translatable("mcdr-singleplayer.setup.escape_hint"),
+                    width / 2, hintY, 0xff888888);
+        }
         super.extractRenderState(graphics, mouseX, mouseY, partialTick);
     }
 
     /** The stalled prompt names the wait; every other status has one fixed paragraph. */
     private static Component message(View view) {
-        if (view.stalledSeconds() > 0) {
+        if (view.status() != Status.FAILED && view.stalledSeconds() > 0) {
             return Component.translatable("mcdr-singleplayer.setup.stalled", view.stalledSeconds());
         }
         return Component.translatable(messageKey(view));

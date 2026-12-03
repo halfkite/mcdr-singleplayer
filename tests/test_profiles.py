@@ -1,6 +1,7 @@
 import io
 import hashlib
 import json
+import os
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from singleplayer_bridge.profiles import child, ensure_profile, import_configs, read_json, recommend, write_json, validate_prime_binding
-from singleplayer_bridge.bootstrap import download_checked, install_dependencies
+from singleplayer_bridge.bootstrap import PIP_INDEXES, download_checked, install_dependencies
 
 
 def world(tmp, name):
@@ -97,6 +98,61 @@ def test_profile_paths_are_bounded(tmp_path, name):
         child(tmp_path, name)
 
 
+def test_write_json_flushes_and_syncs_before_atomic_replace(tmp_path, monkeypatch):
+    output = tmp_path / 'state.json'
+    previous = {'old': True}
+    updated = {'world': '世界'}
+    write_json(output, previous)
+    original_fsync, original_replace = os.fsync, Path.replace
+    events, temporaries = [], []
+
+    def sync(fd):
+        events.append('fsync')
+        (temporary,) = tmp_path.glob('*.tmp')
+        assert read_json(temporary) == updated
+        assert read_json(output) == previous
+        original_fsync(fd)
+
+    def replace(temporary, target):
+        events.append('replace')
+        assert temporary.parent == output.parent
+        assert target == output
+        temporaries.append(temporary)
+        original_replace(temporary, target)
+
+    monkeypatch.setattr(os, 'fsync', sync)
+    monkeypatch.setattr(Path, 'replace', replace)
+    write_json(output, updated)
+    assert read_json(output) == updated
+    assert output.read_bytes().endswith(b'\n')
+    # 相同目标的连续写入也不应共用临时文件名。
+    previous = updated
+    write_json(output, updated)
+    assert events == ['fsync', 'replace', 'fsync', 'replace']
+    assert temporaries[0] != temporaries[1]
+    assert list(tmp_path.iterdir()) == [output]
+
+
+@pytest.mark.parametrize('failure', ['fsync', 'replace', 'serialize'])
+def test_write_json_preserves_old_file_and_cleans_up_on_failure(tmp_path, monkeypatch, failure):
+    output = tmp_path / 'state.json'
+    write_json(output, {'old': True})
+    before = output.read_bytes()
+
+    def fail(*args):
+        raise OSError(failure)
+
+    if failure == 'fsync':
+        monkeypatch.setattr(os, 'fsync', fail)
+    elif failure == 'replace':
+        monkeypatch.setattr(Path, 'replace', fail)
+    value = {'partial': 1, 'invalid': object()} if failure == 'serialize' else {'new': True}
+    with pytest.raises(TypeError if failure == 'serialize' else OSError):
+        write_json(output, value)
+    assert output.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [output]
+
+
 def test_download_falls_back_and_rejects_modified_mirror(tmp_path):
     calls = []
     good = b'official release'
@@ -120,4 +176,17 @@ def test_pip_falls_back_without_changing_global_python():
         return SimpleNamespace(returncode=0 if len(calls) == 2 else 1)
     install_dependencies('isolated-python', 'requirements.txt', ['https://official', 'https://mirror'], runner)
     assert calls[0][0] == calls[1][0] == 'isolated-python'
-    assert 'https://mirror' in calls[1]
+    assert [args[args.index('--index-url') + 1] for args in calls] == ['https://official', 'https://mirror']
+
+
+def test_pip_tries_default_indexes_in_order_until_a_new_mirror_succeeds():
+    calls = []
+
+    def runner(args, **kwargs):
+        calls.append(args[args.index('--index-url') + 1])
+        return SimpleNamespace(returncode=0 if calls[-1] == PIP_INDEXES[-1] else 1)
+
+    install_dependencies('isolated-python', 'requirements.txt', runner=runner)
+    assert calls == ['https://pypi.org/simple', 'https://pypi.tuna.tsinghua.edu.cn/simple',
+                     'https://mirrors.aliyun.com/pypi/simple/', 'https://mirrors.ustc.edu.cn/pypi/simple',
+                     'https://repo.huaweicloud.com/repository/pypi/simple']

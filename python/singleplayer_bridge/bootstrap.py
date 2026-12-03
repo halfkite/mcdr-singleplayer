@@ -23,8 +23,39 @@ PRIME_HASH = '081c91872ff3f6ab438328b96237e5e8db87ebff28e46b909eca804b6320db2b'
 PRIME_URL = 'https://github.com/TISUnion/PrimeBackup/releases/download/v1.13.1/PrimeBackup-v1.13.1.pyz'
 # The MCDR release this bridge is adapted to; the mod passes the same value before installing.
 MCDR_VERSION = '2.16.0'
-PIP_INDEXES = ['https://pypi.org/simple', 'https://pypi.tuna.tsinghua.edu.cn/simple', 'https://mirrors.aliyun.com/pypi/simple/']
-DEFAULT_MIRRORS = ['https://gh-proxy.com/']
+PIP_INDEXES = ['https://pypi.org/simple', 'https://pypi.tuna.tsinghua.edu.cn/simple',
+               'https://mirrors.aliyun.com/pypi/simple/', 'https://mirrors.ustc.edu.cn/pypi/simple',
+               'https://repo.huaweicloud.com/repository/pypi/simple']
+# 代理仅用于带固定 SHA-256 的 GitHub 发行文件。
+DEFAULT_MIRRORS = ['https://gh-proxy.com/', 'https://ghfast.top/']
+
+
+def _read_runtime_marker(path):
+    try:
+        marker = read_json(path)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError) as exc:
+        logging.warning('Ignoring invalid runtime installation marker %s (%s)', path, type(exc).__name__)
+        return {}
+    if not isinstance(marker, dict):
+        logging.warning('Ignoring invalid runtime installation marker %s (expected a JSON object)', path)
+        return {}
+    if not isinstance(marker.get('mcdr'), str) or not marker['mcdr'].strip():
+        logging.warning('Ignoring invalid runtime installation marker %s (invalid mcdr)', path)
+        return {}
+    # 旧标记可以只记录版本；缺少时间戳或依赖哈希时，正常安装会重新检查依赖。
+    if 'checked_at' in marker:
+        checked_at = marker['checked_at']
+        if type(checked_at) not in (int, float) or not 0 < checked_at <= time.time():
+            logging.warning('Ignoring invalid runtime installation marker %s (invalid checked_at)', path)
+            return {}
+    if 'requirements_sha256' in marker:
+        signature = marker['requirements_sha256']
+        if not isinstance(signature, str) or len(signature) != 64 or any(c not in '0123456789abcdef' for c in signature):
+            logging.warning('Ignoring invalid runtime installation marker %s (invalid requirements_sha256)', path)
+            return {}
+    return marker
 
 
 def download_checked(urls, destination, digest, opener=urllib.request.urlopen):
@@ -111,7 +142,7 @@ def install(common, resources, update=False, progress=None, controller_locked=Fa
     marker = runtime_root / 'runtime-install.json'
     requirements = resources / 'requirements-prime-backup.txt'
     signature = hashlib.sha256(requirements.read_bytes()).hexdigest()
-    previous = read_json(marker) if marker.exists() else {}
+    previous = _read_runtime_marker(marker)
     probe = subprocess.run([str(python), '-c',
         "import apscheduler, sqlalchemy, blake3, mcdreforged, pathspec, psutil, pydantic, pytz, typing_extensions, xxhash, zstandard; "
         "from importlib.metadata import version; assert version('mcdreforged') == '" + MCDR_VERSION + "'"],
@@ -168,8 +199,9 @@ def install(common, resources, update=False, progress=None, controller_locked=Fa
 
 def install_state(common, expected=MCDR_VERSION):
     """Report whether the shared runtime already offers the adapted MCDR release."""
-    common = Path(common).resolve()
-    environment = common / 'runtime/.bridge-venv'
+    runtime_root = Path(common).resolve() / 'runtime'
+    marker = _read_runtime_marker(runtime_root / 'runtime-install.json')
+    environment = runtime_root / '.bridge-venv'
     python = environment / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
     if not python.exists():
         return 'missing', 'the isolated environment is absent'
@@ -180,8 +212,6 @@ def install_state(common, expected=MCDR_VERSION):
         return 'broken', 'the isolated environment cannot load MCDR'
     installed = (probe.stdout or '').strip().splitlines()
     version = installed[-1] if installed else ''
-    marker_path = common / 'runtime/runtime-install.json'
-    marker = read_json(marker_path) if marker_path.exists() else {}
     # An older marker records an installation that predates this bridge build.
     if marker.get('mcdr') != expected:
         return 'outdated', f"the installation marker records {marker.get('mcdr') or 'no version'}"

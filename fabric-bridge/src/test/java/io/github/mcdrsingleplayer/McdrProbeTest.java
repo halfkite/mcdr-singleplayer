@@ -29,6 +29,15 @@ class McdrProbeTest {
         assertEquals("missing", result.reason());
     }
 
+    @Test void aDamagedMarkerAsksForRepairWithoutWritingIt(@TempDir Path game) throws Exception {
+        Path marker = environment(game).resolve("runtime/runtime-install.json");
+        for (String damaged : new String[]{"", "{\"mcdr\":", "[]", "{\"mcdr\":123}"}) {
+            Files.writeString(marker, damaged);
+            assertEquals(new Result(false, "broken"), unpack(probe(game)));
+            assertEquals(damaged, Files.readString(marker));
+        }
+    }
+
     @Test void anOlderMcdrReleaseAsksForAnUpdate(@TempDir Path game) throws Exception {
         Path common = environment(game);
         writeMarker(common, "2.15.0");

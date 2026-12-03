@@ -1,4 +1,5 @@
 """Validate the published release against the checked-out compatibility manifest."""
+import argparse
 import json
 import re
 from pathlib import Path
@@ -13,9 +14,16 @@ def declared_bridge_version(root=ROOT):
     gradle = (root / 'fabric-bridge/gradle.properties').read_text(encoding='utf8')
     version = re.search(r'^version=(.+)$', gradle, re.MULTILINE).group(1).strip()
     bridge = (root / 'fabric-bridge/src/main/java/io/github/mcdrsingleplayer/SingleplayerBridge.java').read_text(encoding='utf8')
-    fallback = re.search(r'BUNDLED_VERSION = "([^"]+)"', bridge).group(1)
-    if fallback != version:
-        raise SystemExit(f'SingleplayerBridge.java BUNDLED_VERSION {fallback} does not match gradle.properties {version}')
+    runtime = (root / 'fabric-bridge/src/main/java/io/github/mcdrsingleplayer/AutoRuntime.java').read_text(encoding='utf8')
+    python = (root / 'python/singleplayer_bridge/__init__.py').read_text(encoding='utf8')
+    declarations = {
+        'SingleplayerBridge.java BUNDLED_VERSION': re.search(r'BUNDLED_VERSION = "([^"]+)"', bridge).group(1),
+        'AutoRuntime.java BRIDGE_VERSION': re.search(r'BRIDGE_VERSION = "([^"]+)"', runtime).group(1),
+        'singleplayer_bridge.__version__': re.search(r"^__version__ = '([^']+)'", python, re.MULTILINE).group(1),
+    }
+    for label, declared in declarations.items():
+        if declared != version:
+            raise SystemExit(f'{label} {declared} does not match gradle.properties {version}')
     for name in ('python', 'prime-backup-adapter', 'chunk-backup-adapter'):
         metadata = json.loads((root / name / 'mcdreforged.plugin.json').read_text(encoding='utf8'))
         if metadata['version'] != version:
@@ -36,8 +44,16 @@ def installed_mcdr_version(root=ROOT):
     return python
 
 
-def main():
+def main(argv=()):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--local-tag', help='Check a proposed tag without requiring an existing GitHub Release')
+    args = parser.parse_args(argv)
     matrix = json.loads(Path('compat/versions.json').read_text(encoding='utf8'))
+    if args.local_tag is not None:
+        if args.local_tag.removeprefix('v') != matrix['modVersion'] or declared_bridge_version() != matrix['modVersion']:
+            raise SystemExit('Proposed tag, compatibility matrix and bridge version must match')
+        print('Validated proposed tag', args.local_tag, 'with MCDR', installed_mcdr_version())
+        return
     release = json.loads(Path('release-metadata.json').read_text(encoding='utf8'))
     if release['isDraft'] or release['tagName'].removeprefix('v') != matrix['modVersion']:
         raise SystemExit('Publish requires a published Release tag matching compat/versions.json')
@@ -48,4 +64,4 @@ def main():
           'with MCDR', installed_mcdr_version())
 
 if __name__ == '__main__':
-    main()
+    main(None)

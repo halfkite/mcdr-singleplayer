@@ -16,7 +16,7 @@ final class AutoRuntime {
     /** The tested MCDR release; the bundle's bootstrap.py declares the same version. */
     private static final String EXPECTED_MCDR = "2.16.0";
     /** Fallback for the materials folder when the mod container is unavailable; matches gradle.properties. */
-    private static final String BRIDGE_VERSION = "0.7.0";
+    private static final String BRIDGE_VERSION = "0.8.1";
     private static final long SETUP_RECHECK_MILLIS = 3000;
     private final BridgeConfig config;
     private final Path gameConfig;
@@ -36,6 +36,9 @@ final class AutoRuntime {
     private volatile boolean closing;
     private volatile PythonStatus pythonStatus = PythonStatus.CHECKING;
     private volatile InstallProgress installProgress = new InstallProgress("preparing", 0);
+    private volatile Failure failure;
+
+    private record Failure(InstallProgress progress, Integer exitCode, String launchError) { }
     /** Cached reading of the controller's retire status, refreshed when the file changes. */
     private long stalledModified;
     private int stalledValue;
@@ -232,12 +235,33 @@ final class AutoRuntime {
         return '"' + value.replace("\"", "") + '"';
     }
 
-    /** Installs MCDR after the user accepted the download from the main menu. */
-    void requestInstall() {
-        if (setup == null) return;
+    /** 用户同意后安装；上次失败时直接重启已经退出的安装流程。 */
+    synchronized void requestInstall() {
+        if (closing || setup == null) return;
+        boolean retry = failure != null;
+        if (!retry && installRequested.getCount() == 0) return;
+        failure = null;
+        installProgress = new InstallProgress("preparing", 0);
         setup.installing();
         setup.write();
-        installRequested.countDown();
+        if (retry) Thread.ofVirtual().name("mcdr-install-retry").start(this::startController);
+        else installRequested.countDown();
+    }
+
+    Path exportInstallError() throws IOException {
+        Failure snapshot = failure;
+        return InstallErrorReport.write(common, InstallErrorReport.downloads(), bridgeVersion,
+                snapshot == null ? installProgress : snapshot.progress(),
+                snapshot == null ? null : snapshot.exitCode(), snapshot == null ? null : snapshot.launchError(),
+                config.token);
+    }
+
+    private synchronized void recordFailure(InstallProgress progress, Integer exitCode, String launchError) {
+        if (closing) return;
+        failure = new Failure(progress, exitCode, launchError);
+        installProgress = new InstallProgress("failed", 0);
+        setup.check("failed");
+        setup.write();
     }
 
     synchronized void requestSetup(String action, String player) {
@@ -295,6 +319,8 @@ final class AutoRuntime {
                 return;
             }
             if (closing) return;
+            setup.installing();
+            setup.write();
         }
         startController();
     }
@@ -357,10 +383,16 @@ final class AutoRuntime {
         Path marker = runtimeRoot.resolve("runtime-install.json");
         String installed;
         try {
-            installed = com.google.gson.JsonParser.parseString(Files.readString(marker))
-                    .getAsJsonObject().get("mcdr").getAsString();
-        } catch (IOException | RuntimeException e) {
+            String text = Files.readString(marker);
+            if (text.startsWith("\uFEFF")) text = text.substring(1);
+            var version = com.google.gson.JsonParser.parseString(text).getAsJsonObject().get("mcdr");
+            if (version == null || !version.isJsonPrimitive() || !version.getAsJsonPrimitive().isString()
+                    || version.getAsString().isBlank()) return new SetupCheck(false, "broken");
+            installed = version.getAsString();
+        } catch (NoSuchFileException e) {
             return new SetupCheck(false, "missing");
+        } catch (IOException | RuntimeException e) {
+            return new SetupCheck(false, "broken");
         }
         if (!EXPECTED_MCDR.equals(installed)) return new SetupCheck(false, "outdated");
         String reported = mcdrVersion(environmentPython);
@@ -434,31 +466,37 @@ final class AutoRuntime {
                     "--client-id", clientId, "--parent-pid", Long.toString(ProcessHandle.current().pid())));
             Files.createDirectories(common.resolve("log"));
             LOGGER.info("MCDR controller starting; shared directory: {}. Installation progress: bootstrap.log", common);
+            Path progressFile = stateFile.resolveSibling("install-progress.json");
             while (!closing) {
+                Files.deleteIfExists(progressFile);
                 Process process = new ProcessBuilder(command).redirectErrorStream(true)
                         .redirectOutput(ProcessBuilder.Redirect.appendTo(common.resolve("log/bootstrap.log").toFile())).start();
                 if (!config.autoInstall) installProgress = new InstallProgress("starting", 0);
-                Path progressFile = stateFile.resolveSibling("install-progress.json");
                 while (!closing) {
+                    boolean exited = process.waitFor(500, TimeUnit.MILLISECONDS);
                     try {
                         if (Files.isRegularFile(progressFile) && Files.size(progressFile) <= 4096) {
                             InstallProgress value = InstallProgress.parse(Files.readString(progressFile), clientId);
-                            if (value != null) installProgress = value;
+                            // 失败是终态，保留最后观察到的工作阶段给诊断报告。
+                            if (value != null && !value.stage().equals("failed")) installProgress = value;
                         }
-                    } catch (IOException ignored) { /* Retain the last stage during atomic replacement. */ }
-                    if (process.waitFor(500, TimeUnit.MILLISECONDS)) {
-                        if (!closing) installProgress = new InstallProgress(process.exitValue() == 2 ? "waiting_instance" : "failed", 0);
-                        break;
-                    }
+                    } catch (IOException ignored) { /* 保留原子替换前的进度。 */ }
+                    if (exited) break;
                 }
-                if (closing || process.exitValue() != 2) break;
+                if (closing) return;
+                int exitCode = process.exitValue();
+                if (exitCode != 2) {
+                    recordFailure(installProgress, exitCode, null);
+                    return;
+                }
+                installProgress = new InstallProgress("waiting_instance", 0);
                 Thread.sleep(1000);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (Exception e) {
-            installProgress = new InstallProgress("failed", 0);
             LOGGER.error("Automatic MCDR installation failed ({})", e.getMessage());
+            recordFailure(installProgress, null, e.toString());
         }
     }
 

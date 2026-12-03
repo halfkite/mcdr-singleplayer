@@ -35,7 +35,7 @@ public final class SingleplayerBridge implements ModInitializer {
     /** The mod entrypoint, so the title screen widget can read this launch's setup state. */
     private static volatile SingleplayerBridge INSTANCE;
     /** Fallback for the bundled materials folder; matches gradle.properties and is release-checked. */
-    private static final String BUNDLED_VERSION = "0.8.0";
+    private static final String BUNDLED_VERSION = "0.8.1";
     private volatile BridgeEndpoint endpoint;
     private volatile MinecraftServer worldServer;
     private BridgeConfig config;
@@ -46,6 +46,7 @@ public final class SingleplayerBridge implements ModInitializer {
     private boolean pythonPromptDismissed;
     private InstallProgress.Feedback installFeedback = new InstallProgress.Feedback();
     private boolean mcdrSetupPromptShown;
+    private boolean mcdrFailurePromptShown;
     private boolean mcdrRetirePromptShown;
     private boolean mcdrSetupPromptDismissed;
     private boolean mcdrNoticeAnnounced;
@@ -171,8 +172,8 @@ public final class SingleplayerBridge implements ModInitializer {
                     // A new visit to the menu may announce the missing runtime once more.
                     mcdrNoticeAnnounced = false;
                     pollMcdrSetup(client);
-                    if (!mcdrSetupPromptDismissed) maybeOpenMcdrSetupPrompt(client);
-            maybeOpenRetirePrompt(client);
+                    maybeOpenMcdrSetupPrompt(client);
+                    maybeOpenRetirePrompt(client);
                 } else if (runtime.pythonReady()) {
                     InstallProgress value = currentInstallProgress();
                     // Only real installation work is narrated; a running controller must stay quiet.
@@ -220,11 +221,17 @@ public final class SingleplayerBridge implements ModInitializer {
 
     /** One dismissible prompt per launch; the menu button reopens the same information later. */
     private void maybeOpenMcdrSetupPrompt(Minecraft client) {
-        if (mcdrSetupPromptShown) return;
-        if (!(client.gui.screen() instanceof TitleScreen)) return;
         if (client.getSingleplayerServer() != null) return;
         McdrSetup setup = runtime.setupStatus();
-        if (setup != null && setup.actionNeeded() && !setup.reason().isEmpty()) {
+        boolean failed = setupStatus(setup, currentInstallProgress()) == McdrSetupScreen.Status.FAILED;
+        if (!failed) mcdrFailurePromptShown = false;
+        if (client.gui.screen() instanceof McdrSetupScreen && failed) mcdrFailurePromptShown = true;
+        if (!(client.gui.screen() instanceof TitleScreen)) return;
+        if (failed && !mcdrFailurePromptShown) {
+            mcdrFailurePromptShown = true;
+            openMcdrSetup(client, false);
+        } else if (!failed && !mcdrSetupPromptDismissed && !mcdrSetupPromptShown
+                && setup != null && setup.actionNeeded() && !setup.reason().isEmpty()) {
             mcdrSetupPromptShown = true;
             openMcdrSetup(client, true);
         }
@@ -253,6 +260,7 @@ public final class SingleplayerBridge implements ModInitializer {
             @Override public McdrSetupScreen.View view() { return mcdrSetupView(); }
 
             @Override public void install() {
+                mcdrFailurePromptShown = false;
                 runtime.requestInstall();
                 client.gui.setScreen(null);
             }
@@ -272,6 +280,19 @@ public final class SingleplayerBridge implements ModInitializer {
             }
 
             @Override public void openConsole() { showConsole(client); }
+
+            @Override public void exportError(java.util.function.Consumer<Path> finished) {
+                Thread.ofVirtual().name("mcdr-export-error").start(() -> {
+                    Path report = null;
+                    try {
+                        report = runtime.exportInstallError();
+                    } catch (java.io.IOException | RuntimeException e) {
+                        LOGGER.warn("Could not export MCDR setup report", e);
+                    }
+                    Path result = report;
+                    client.execute(() -> finished.accept(result));
+                });
+            }
 
             @Override public void terminate() {
                 mcdrRetirePromptShown = true;
